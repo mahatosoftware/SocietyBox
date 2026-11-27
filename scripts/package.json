@@ -1,0 +1,11 @@
+{
+  "name": "societybox-workers",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "firebase-admin": "^13.2.0"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^4.0.1"
+  }
+}

@@ -1,0 +1,1036 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model (No-Cloud-Functions Architecture)
+// ===============================================================
+//
+// This security rules file assumes the following Firestore data structures:
+//
+// Collection: users/{userId}
+// Fields:
+//   - uid: string (required, immutable, == userId)
+//   - email: string (required, valid email, <= 254 chars)
+//   - displayName: string (required, 1..100 chars)
+//   - photoUrl: string (optional, valid http/https URL, <= 500 chars)
+//   - activeSocietyId: string (optional, <= 128 chars; owner may only set to a society they created or belong to)
+//   - isSuperAdmin: bool (optional, immutable on client; bootstrap/Admin SDK managed)
+//   - createdAt: timestamp (required, immutable)
+//   - updatedAt: timestamp (optional)
+//
+// Subcollection: users/{userId}/preferences/{societyId}
+// Fields:
+//   - pinnedModuleIds: list<string> (optional, <= 30 items)
+//   - hiddenModuleIds: list<string> (optional, <= 30 items)
+//   - favoriteCategories: list<string> (optional, <= 50 items)
+//   - moduleNotifications: map<string, bool> (optional, <= 30 keys)
+//   - updatedAt: timestamp (optional)
+//
+// Collection: societyJoinCodes/{joinCode}
+// Fields:
+//   - societyId: string (required, 1..128 chars, immutable)
+//   - societyName: string (required, 1..200 chars, immutable)
+//   - approvalStatus: string (required, 'pending' on create; 'approved'|'rejected' by Super Admin)
+//   - createdByUid: string (required, == request.auth.uid on create, immutable)
+//   - createdAt: timestamp (required, immutable)
+//
+// Collection: notificationEvents/{eventId}
+// Fields:
+//   - societyId: string (required, 1..128 chars, belongsToApprovedSociety)
+//   - eventType: string (required, 1..100 chars)
+//   - title: string (required, 1..200 chars)
+//   - body: string (required, 1..1000 chars)
+//   - createdByUid: string (required, == request.auth.uid)
+//   - targetUid: string|null (optional, <= 128 chars)
+//   - targetTopic: string|null (optional, <= 200 chars)
+//   - data: map (optional, <= 30 keys)
+//   - status: string (required, == 'pending')
+//   - attempts: int (required, == 0)
+//   - createdAt: timestamp (required)
+//
+// Collection: societies/{societyId}
+// Fields:
+//   - name, registrationNumber, address, city, pinCode, totalFlats, joinCode,
+//     approvalStatus, subscriptionPlan, createdByUid, reviewedByUid,
+//     rejectionReason, createdAt, approvedAt, reviewedAt
+//
+// Subcollection: societies/{societyId}/members/{memberId}
+//   - uid, displayName, email, flatNumber, role, membershipStatus, permissions, joinedAt, updatedAt
+//   - (optional legacy compatibility: roleId, status, customPermissions)
+// Subcollection: societies/{societyId}/settings/{settingId}
+//   - modules, policies, permissions (Super Admin on approve or Society Admin)
+//   - subscription (read-only for clients)
+// Subcollection: societies/{societyId}/resources/{resourceId}
+// Subcollection: societies/{societyId}/bookings/{bookingId}
+// Subcollection: societies/{societyId}/bookingSlotLocks/{lockId}
+// Subcollection: societies/{societyId}/borrowings/{borrowingId}
+// Subcollection: societies/{societyId}/activeBorrowingLocks/{lockId}
+// Subcollection: societies/{societyId}/groups/{groupId}
+// Subcollection: societies/{societyId}/purchaseCampaigns/{campaignId}
+//   - Subcollection: interests/{uid}
+//   - Subcollection: votes/{uid}
+// Subcollection: societies/{societyId}/purchaseParticipants/{participantId}
+// Subcollection: societies/{societyId}/vendorQuotations/{quotationId}
+// Subcollection: societies/{societyId}/purchaseOrders/{purchaseId}
+// Subcollection: societies/{societyId}/contributions/{contributionId}
+// Subcollection: societies/{societyId}/paymentTransactionLocks/{lockId}
+// Subcollection: societies/{societyId}/assets/{assetId}
+// Subcollection: societies/{societyId}/damageReports/{reportId}
+// Subcollection: societies/{societyId}/maintenance/{maintenanceId}
+// Subcollection: societies/{societyId}/auditLogs/{auditId} (immutable)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default deny all reads and writes at root
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isSuperAdmin() {
+      return isAuthenticated() &&
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isSuperAdmin == true;
+    }
+
+    function memberDoc(societyId) {
+      return get(/databases/$(database)/documents/societies/$(societyId)/members/$(request.auth.uid));
+    }
+
+    function belongsToSociety(societyId) {
+      return isAuthenticated() &&
+             exists(/databases/$(database)/documents/societies/$(societyId)/members/$(request.auth.uid));
+    }
+
+    function belongsToApprovedSociety(societyId) {
+      return belongsToSociety(societyId) &&
+             (memberDoc(societyId).data.membershipStatus == 'active' ||
+              memberDoc(societyId).data.status == 'active') &&
+             get(/databases/$(database)/documents/societies/$(societyId)).data.approvalStatus == 'approved';
+    }
+
+    function memberRole(societyId) {
+      let data = memberDoc(societyId).data;
+      return ('role' in data && data.role != null)
+             ? data.role
+             : (('roleId' in data) ? data.roleId : '');
+    }
+
+    function hasRole(societyId, roles) {
+      return belongsToApprovedSociety(societyId) &&
+             memberRole(societyId) in roles;
+    }
+
+    function isSocietyAdmin(societyId) {
+      return hasRole(societyId, ['society_admin']);
+    }
+
+    function isResourceManagerOrAdmin(societyId) {
+      return hasRole(societyId, ['society_admin', 'module_admin', 'resource_manager', 'facility_manager']);
+    }
+
+    function isOrganizerOrAdmin(societyId) {
+      return hasRole(societyId, ['society_admin', 'module_admin', 'group_organizer']);
+    }
+
+    function isCampaignOrganizer(societyId, campaignId) {
+      return campaignId is string &&
+             campaignId.size() >= 1 &&
+             exists(/databases/$(database)/documents/societies/$(societyId)/purchaseCampaigns/$(campaignId)) &&
+             get(/databases/$(database)/documents/societies/$(societyId)/purchaseCampaigns/$(campaignId)).data.organizerUid == request.auth.uid;
+    }
+
+    function isAssetManagerOrAdmin(societyId) {
+      return hasRole(societyId, ['society_admin', 'module_admin', 'group_organizer', 'resource_manager', 'facility_manager']);
+    }
+
+    function isMaintenanceManagerOrAdmin(societyId) {
+      return hasRole(societyId, ['society_admin', 'module_admin', 'facility_manager', 'resource_manager']);
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function validStringLength(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+             request.resource.data[field].size() >= minLen &&
+             request.resource.data[field].size() <= maxLen;
+    }
+
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+             request.resource.data[field] == null ||
+             (request.resource.data[field] is string &&
+              request.resource.data[field].size() >= minLen &&
+              request.resource.data[field].size() <= maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() <= 254 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+             url.size() <= 500 &&
+             (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    function isNonNegativeNumber(val) {
+      return (val is int || val is float) && val >= 0;
+    }
+
+    function isPositiveNumber(val) {
+      return (val is int || val is float) && val > 0;
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidUserCreate(userId) {
+      return hasRequiredFields(['uid', 'email', 'displayName', 'createdAt']) &&
+             hasOnlyAllowedFields(['uid', 'email', 'displayName', 'photoUrl', 'createdAt', 'updatedAt']) &&
+             request.resource.data.uid == userId &&
+             isValidEmail(request.resource.data.email) &&
+             validStringLength('displayName', 1, 100) &&
+             (!('photoUrl' in request.resource.data) || request.resource.data.photoUrl == null || isValidUrl(request.resource.data.photoUrl)) &&
+             request.resource.data.createdAt is timestamp &&
+             (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp);
+    }
+
+    function isValidActiveSocietyChange(userId) {
+      let newSocId = request.resource.data.activeSocietyId;
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['activeSocietyId']) ||
+             (newSocId is string &&
+              newSocId.size() >= 1 &&
+              newSocId.size() <= 128 &&
+              (existsAfter(/databases/$(database)/documents/societies/$(newSocId)/members/$(userId)) ||
+               (existsAfter(/databases/$(database)/documents/societies/$(newSocId)) &&
+                getAfter(/databases/$(database)/documents/societies/$(newSocId)).data.createdByUid == userId)));
+    }
+
+    function isValidUserUpdate(userId) {
+      return hasRequiredFields(['uid', 'email', 'displayName', 'createdAt']) &&
+             hasOnlyAllowedFields(['uid', 'email', 'displayName', 'photoUrl', 'activeSocietyId', 'isSuperAdmin', 'createdAt', 'updatedAt']) &&
+             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'photoUrl', 'email', 'updatedAt', 'activeSocietyId']) &&
+             request.resource.data.uid == userId &&
+             isValidEmail(request.resource.data.email) &&
+             validStringLength('displayName', 1, 100) &&
+             (!('photoUrl' in request.resource.data) || request.resource.data.photoUrl == null || isValidUrl(request.resource.data.photoUrl)) &&
+             (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp) &&
+             isValidActiveSocietyChange(userId);
+    }
+
+    function isValidResidentPreferences() {
+      return hasOnlyAllowedFields(['pinnedModuleIds', 'hiddenModuleIds', 'favoriteCategories', 'moduleNotifications', 'updatedAt']) &&
+             (!('pinnedModuleIds' in request.resource.data) || isValidList(request.resource.data.pinnedModuleIds, 30)) &&
+             (!('hiddenModuleIds' in request.resource.data) || isValidList(request.resource.data.hiddenModuleIds, 30)) &&
+             (!('favoriteCategories' in request.resource.data) || isValidList(request.resource.data.favoriteCategories, 50)) &&
+             (!('moduleNotifications' in request.resource.data) || (request.resource.data.moduleNotifications is map && request.resource.data.moduleNotifications.keys().size() <= 30)) &&
+             (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp);
+    }
+
+    function isValidSocietyJoinCodeCreate() {
+      return hasRequiredFields(['societyId', 'societyName', 'approvalStatus', 'createdByUid', 'createdAt']) &&
+             hasOnlyAllowedFields(['societyId', 'societyName', 'approvalStatus', 'createdByUid', 'createdAt']) &&
+             validStringLength('societyId', 1, 128) &&
+             validStringLength('societyName', 1, 200) &&
+             request.resource.data.approvalStatus == 'pending' &&
+             request.resource.data.createdByUid == request.auth.uid &&
+             request.resource.data.createdAt is timestamp;
+    }
+
+    function isValidSocietyJoinCodeUpdate() {
+      return hasRequiredFields(['societyId', 'societyName', 'approvalStatus', 'createdByUid', 'createdAt']) &&
+             hasOnlyAllowedFields(['societyId', 'societyName', 'approvalStatus', 'createdByUid', 'createdAt']) &&
+             request.resource.data.approvalStatus in ['approved', 'rejected'] &&
+             areImmutableFieldsUnchanged(['societyId', 'societyName', 'createdByUid', 'createdAt']);
+    }
+
+    function isValidSocietyCreate() {
+      return hasRequiredFields(['name', 'registrationNumber', 'address', 'city', 'pinCode', 'totalFlats', 'joinCode', 'approvalStatus', 'subscriptionPlan', 'createdByUid', 'createdAt']) &&
+             hasOnlyAllowedFields(['name', 'registrationNumber', 'address', 'city', 'pinCode', 'totalFlats', 'joinCode', 'approvalStatus', 'subscriptionPlan', 'createdByUid', 'createdAt']) &&
+             validStringLength('name', 1, 200) &&
+             validStringLength('registrationNumber', 1, 100) &&
+             validStringLength('address', 1, 500) &&
+             validStringLength('city', 1, 100) &&
+             validStringLength('pinCode', 1, 20) &&
+             request.resource.data.totalFlats is int &&
+             request.resource.data.totalFlats >= 1 &&
+             request.resource.data.totalFlats <= 100000 &&
+             validStringLength('joinCode', 4, 32) &&
+             request.resource.data.approvalStatus == 'pending' &&
+             validStringLength('subscriptionPlan', 1, 50) &&
+             request.resource.data.createdByUid == request.auth.uid &&
+             request.resource.data.createdAt is timestamp;
+    }
+
+    function isValidSocietyUpdate() {
+      return hasRequiredFields(['name', 'registrationNumber', 'address', 'city', 'pinCode', 'totalFlats', 'joinCode', 'approvalStatus', 'subscriptionPlan', 'createdByUid', 'createdAt']) &&
+             hasOnlyAllowedFields(['name', 'registrationNumber', 'address', 'city', 'pinCode', 'totalFlats', 'joinCode', 'approvalStatus', 'subscriptionPlan', 'createdByUid', 'reviewedByUid', 'rejectionReason', 'createdAt', 'approvedAt', 'reviewedAt']) &&
+             request.resource.data.approvalStatus in ['pending', 'approved', 'rejected'] &&
+             areImmutableFieldsUnchanged(['name', 'registrationNumber', 'address', 'city', 'pinCode', 'totalFlats', 'joinCode', 'subscriptionPlan', 'createdByUid', 'createdAt']) &&
+             isValidOptionalString('reviewedByUid', 1, 128) &&
+             isValidOptionalString('rejectionReason', 1, 1000) &&
+             (!('approvedAt' in request.resource.data) || request.resource.data.approvedAt is timestamp) &&
+             (!('reviewedAt' in request.resource.data) || request.resource.data.reviewedAt is timestamp);
+    }
+
+    function isValidMemberBase(memberId) {
+      let validRoles = ['society_admin', 'module_admin', 'resource_manager', 'facility_manager', 'group_organizer', 'resident'];
+      let validStatuses = ['pending', 'active', 'suspended', 'rejected', 'removed'];
+      return hasRequiredFields(['uid', 'displayName', 'email', 'flatNumber', 'role', 'membershipStatus', 'permissions', 'joinedAt']) &&
+             hasOnlyAllowedFields(['uid', 'displayName', 'email', 'flatNumber', 'role', 'membershipStatus', 'permissions', 'joinedAt', 'updatedAt', 'roleId', 'status', 'customPermissions']) &&
+             request.resource.data.uid == memberId &&
+             validStringLength('displayName', 1, 100) &&
+             request.resource.data.email is string &&
+             request.resource.data.email.size() <= 254 &&
+             validStringLength('flatNumber', 1, 50) &&
+             request.resource.data.role in validRoles &&
+             request.resource.data.membershipStatus in validStatuses &&
+             isValidList(request.resource.data.permissions, 100) &&
+             request.resource.data.joinedAt is timestamp &&
+             (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp) &&
+             isValidOptionalString('roleId', 1, 64) &&
+             isValidOptionalString('status', 1, 32) &&
+             (!('customPermissions' in request.resource.data) || isValidList(request.resource.data.customPermissions, 100));
+    }
+
+    function isValidModuleSettings() {
+      return hasOnlyAllowedFields(['modules', 'updatedAt', 'updatedBy']) &&
+             (!('modules' in request.resource.data) || (request.resource.data.modules is map && request.resource.data.modules.keys().size() <= 50)) &&
+             (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp) &&
+             isValidOptionalString('updatedBy', 1, 128);
+    }
+
+    function isValidPoliciesSettings() {
+      return hasOnlyAllowedFields(['societyDefault', 'modulePolicies', 'categoryPolicies', 'resourceOverrides', 'version', 'updatedAt', 'updatedBy']) &&
+             (!('societyDefault' in request.resource.data) || request.resource.data.societyDefault is map) &&
+             (!('modulePolicies' in request.resource.data) || request.resource.data.modulePolicies is map) &&
+             (!('categoryPolicies' in request.resource.data) || request.resource.data.categoryPolicies is map) &&
+             (!('resourceOverrides' in request.resource.data) || request.resource.data.resourceOverrides is map) &&
+             (!('version' in request.resource.data) || request.resource.data.version is int) &&
+             (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp) &&
+             isValidOptionalString('updatedBy', 1, 128);
+    }
+
+    function isValidPermissionsSettings() {
+      return hasOnlyAllowedFields(['roles', 'roleOverrides', 'customRoles', 'updatedAt', 'updatedBy']) &&
+             (!('roles' in request.resource.data) || request.resource.data.roles is map) &&
+             (!('roleOverrides' in request.resource.data) || request.resource.data.roleOverrides is map) &&
+             (!('customRoles' in request.resource.data) || request.resource.data.customRoles is map) &&
+             (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp) &&
+             isValidOptionalString('updatedBy', 1, 128);
+    }
+
+    function isValidResource() {
+      let validModules = ['library', 'sports_equipment', 'amenity_booking', 'group_buy', 'community_pools', 'community_sharing', 'event_equipment', 'community_activities'];
+      let validStatuses = ['available', 'reserved', 'borrowed', 'maintenance', 'retired'];
+      return hasRequiredFields(['moduleId', 'category', 'title', 'description', 'totalQuantity', 'availableQuantity', 'status', 'qrCode']) &&
+             hasOnlyAllowedFields(['moduleId', 'category', 'title', 'description', 'totalQuantity', 'availableQuantity', 'status', 'qrCode', 'ownerUid', 'metadata', 'createdAt', 'updatedAt']) &&
+             request.resource.data.moduleId in validModules &&
+             validStringLength('category', 1, 100) &&
+             validStringLength('title', 1, 200) &&
+             validStringLength('description', 0, 2000) &&
+             request.resource.data.totalQuantity is int &&
+             request.resource.data.totalQuantity >= 0 &&
+             request.resource.data.totalQuantity <= 100000 &&
+             request.resource.data.availableQuantity is int &&
+             request.resource.data.availableQuantity >= 0 &&
+             request.resource.data.availableQuantity <= request.resource.data.totalQuantity &&
+             request.resource.data.status in validStatuses &&
+             validStringLength('qrCode', 1, 200) &&
+             isValidOptionalString('ownerUid', 1, 128) &&
+             (!('metadata' in request.resource.data) || (request.resource.data.metadata is map && request.resource.data.metadata.keys().size() <= 50)) &&
+             (!('createdAt' in request.resource.data) || request.resource.data.createdAt is timestamp) &&
+             (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp);
+    }
+
+    function isValidBorrowingCreate() {
+      return hasRequiredFields(['resourceId', 'resourceTitle', 'moduleId', 'memberId', 'memberName', 'status', 'issuedAt', 'dueAt', 'renewalCount', 'conditionOnIssue', 'lateFee', 'idempotencyKey']) &&
+             hasOnlyAllowedFields(['resourceId', 'resourceTitle', 'moduleId', 'memberId', 'memberName', 'status', 'issuedAt', 'dueAt', 'renewalCount', 'conditionOnIssue', 'lateFee', 'idempotencyKey']) &&
+             validStringLength('resourceId', 1, 128) &&
+             validStringLength('resourceTitle', 0, 200) &&
+             validStringLength('moduleId', 1, 64) &&
+             request.resource.data.memberId == request.auth.uid &&
+             validStringLength('memberName', 1, 100) &&
+             request.resource.data.status == 'issued' &&
+             request.resource.data.issuedAt is timestamp &&
+             request.resource.data.dueAt is timestamp &&
+             request.resource.data.renewalCount == 0 &&
+             validStringLength('conditionOnIssue', 1, 100) &&
+             isNonNegativeNumber(request.resource.data.lateFee) &&
+             validStringLength('idempotencyKey', 1, 128);
+    }
+
+    function isValidBorrowingUpdate() {
+      let isReturn = resource.data.status == 'issued' &&
+                     request.resource.data.status == 'returned' &&
+                     areImmutableFieldsUnchanged(['resourceId', 'resourceTitle', 'moduleId', 'memberId', 'memberName', 'issuedAt', 'dueAt', 'renewalCount', 'conditionOnIssue', 'idempotencyKey']) &&
+                     (!('returnedAt' in request.resource.data) || request.resource.data.returnedAt is timestamp) &&
+                     isValidOptionalString('conditionOnReturn', 1, 100);
+      let isRenew = resource.data.status == 'issued' &&
+                    request.resource.data.status == 'issued' &&
+                    request.resource.data.renewalCount is int &&
+                    request.resource.data.renewalCount == resource.data.renewalCount + 1 &&
+                    request.resource.data.renewalCount <= 2 &&
+                    request.resource.data.dueAt is timestamp &&
+                    areImmutableFieldsUnchanged(['resourceId', 'resourceTitle', 'moduleId', 'memberId', 'memberName', 'issuedAt', 'conditionOnIssue', 'lateFee', 'idempotencyKey']);
+      return hasRequiredFields(['resourceId', 'moduleId', 'memberId', 'status', 'issuedAt', 'dueAt', 'renewalCount']) &&
+             hasOnlyAllowedFields(['resourceId', 'resourceTitle', 'moduleId', 'memberId', 'memberName', 'status', 'issuedAt', 'dueAt', 'returnedAt', 'renewalCount', 'conditionOnIssue', 'conditionOnReturn', 'lateFee', 'idempotencyKey']) &&
+             (isReturn || isRenew);
+    }
+
+    function isValidActiveBorrowingLockCreate() {
+      return hasRequiredFields(['borrowingId', 'resourceId', 'memberId', 'createdAt']) &&
+             hasOnlyAllowedFields(['borrowingId', 'resourceId', 'memberId', 'createdAt']) &&
+             validStringLength('borrowingId', 1, 128) &&
+             validStringLength('resourceId', 1, 128) &&
+             request.resource.data.memberId == request.auth.uid &&
+             request.resource.data.createdAt is timestamp;
+    }
+
+    function isValidBookingCreate(societyId) {
+      return hasRequiredFields(['resourceId', 'resourceTitle', 'moduleId', 'memberId', 'memberName', 'startTime', 'endTime', 'status', 'slotLockIds', 'createdAt']) &&
+             hasOnlyAllowedFields(['resourceId', 'resourceTitle', 'moduleId', 'memberId', 'memberName', 'startTime', 'endTime', 'status', 'slotLockIds', 'notes', 'createdAt']) &&
+             validStringLength('resourceId', 1, 128) &&
+             validStringLength('resourceTitle', 0, 200) &&
+             validStringLength('moduleId', 1, 64) &&
+             request.resource.data.memberId == request.auth.uid &&
+             validStringLength('memberName', 1, 100) &&
+             request.resource.data.startTime is timestamp &&
+             request.resource.data.endTime is timestamp &&
+             request.resource.data.startTime < request.resource.data.endTime &&
+             request.resource.data.status in ['pending', 'confirmed', 'maintenance'] &&
+             (request.resource.data.status != 'maintenance' || isResourceManagerOrAdmin(societyId)) &&
+             isValidList(request.resource.data.slotLockIds, 48) &&
+             isValidOptionalString('notes', 0, 1000) &&
+             request.resource.data.createdAt is timestamp;
+    }
+
+    function isValidBookingUpdate(societyId) {
+      return hasRequiredFields(['resourceId', 'resourceTitle', 'moduleId', 'memberId', 'memberName', 'startTime', 'endTime', 'status', 'slotLockIds', 'createdAt']) &&
+             hasOnlyAllowedFields(['resourceId', 'resourceTitle', 'moduleId', 'memberId', 'memberName', 'startTime', 'endTime', 'status', 'slotLockIds', 'notes', 'createdAt', 'updatedAt']) &&
+             request.resource.data.status in ['pending', 'confirmed', 'checked_in', 'cancelled', 'no_show', 'maintenance'] &&
+             (request.resource.data.status != 'maintenance' || isResourceManagerOrAdmin(societyId)) &&
+             (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp);
+    }
+
+    function isValidBookingSlotLockCreate() {
+      return hasRequiredFields(['bookingId', 'resourceId', 'memberId', 'createdAt']) &&
+             hasOnlyAllowedFields(['bookingId', 'resourceId', 'memberId', 'createdAt']) &&
+             validStringLength('bookingId', 1, 200) &&
+             validStringLength('resourceId', 1, 128) &&
+             request.resource.data.memberId == request.auth.uid &&
+             request.resource.data.createdAt is timestamp;
+    }
+
+    function isValidGroupCreate() {
+      return hasRequiredFields(['name', 'description', 'ownershipType', 'poolBalance', 'memberIds', 'status', 'createdAt']) &&
+             hasOnlyAllowedFields(['name', 'description', 'ownershipType', 'poolBalance', 'memberIds', 'policy', 'status', 'createdAt', 'updatedAt']) &&
+             validStringLength('name', 1, 150) &&
+             validStringLength('description', 0, 2000) &&
+             request.resource.data.ownershipType in ['society_owned', 'group_owned', 'individual_shared'] &&
+             isNonNegativeNumber(request.resource.data.poolBalance) &&
+             request.resource.data.poolBalance == 0 &&
+             isValidList(request.resource.data.memberIds, 500) &&
+             request.resource.data.memberIds.size() >= 1 &&
+             request.auth.uid in request.resource.data.memberIds &&
+             request.resource.data.status in ['active', 'inactive', 'archived'] &&
+             (!('policy' in request.resource.data) || request.resource.data.policy is map) &&
+             request.resource.data.createdAt is timestamp;
+    }
+
+    function isValidGroupUpdate() {
+      return hasRequiredFields(['name', 'description', 'ownershipType', 'poolBalance', 'memberIds', 'status', 'createdAt']) &&
+             hasOnlyAllowedFields(['name', 'description', 'ownershipType', 'poolBalance', 'memberIds', 'policy', 'status', 'createdAt', 'updatedAt']) &&
+             validStringLength('name', 1, 150) &&
+             validStringLength('description', 0, 2000) &&
+             request.resource.data.ownershipType in ['society_owned', 'group_owned', 'individual_shared'] &&
+             isNonNegativeNumber(request.resource.data.poolBalance) &&
+             isValidList(request.resource.data.memberIds, 500) &&
+             request.resource.data.status in ['active', 'inactive', 'archived'] &&
+             (!('policy' in request.resource.data) || request.resource.data.policy is map) &&
+             (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp);
+    }
+
+    function isValidPurchaseCampaignCreate() {
+      return hasRequiredFields(['title', 'description', 'category', 'estimatedBudget', 'minParticipants', 'maxParticipants', 'status', 'organizerUid', 'allocationModel', 'votingPolicy', 'createdAt']) &&
+             hasOnlyAllowedFields(['title', 'description', 'category', 'estimatedBudget', 'minParticipants', 'maxParticipants', 'interestDeadline', 'confirmationDeadline', 'status', 'organizerUid', 'votingPolicy', 'allocationModel', 'finalizedSnapshot', 'payeeUid', 'payeeName', 'payeePaymentDetails', 'createdAt', 'updatedAt']) &&
+             validStringLength('title', 1, 200) &&
+             validStringLength('description', 0, 2000) &&
+             validStringLength('category', 1, 100) &&
+             isPositiveNumber(request.resource.data.estimatedBudget) &&
+             request.resource.data.minParticipants is int &&
+             request.resource.data.minParticipants >= 1 &&
+             request.resource.data.maxParticipants is int &&
+             request.resource.data.maxParticipants >= request.resource.data.minParticipants &&
+             request.resource.data.maxParticipants <= 5000 &&
+             request.resource.data.status == 'interest' &&
+             request.resource.data.organizerUid == request.auth.uid &&
+             request.resource.data.allocationModel in ['equal', 'custom', 'item_based', 'weighted', 'flat_based', 'sponsor', 'partial_sponsor'] &&
+             request.resource.data.votingPolicy in ['simple_majority', 'weighted_by_units', 'admin_approval'] &&
+             (!('interestDeadline' in request.resource.data) || request.resource.data.interestDeadline is timestamp) &&
+             (!('confirmationDeadline' in request.resource.data) || request.resource.data.confirmationDeadline is timestamp) &&
+             isValidOptionalString('payeeUid', 1, 128) &&
+             isValidOptionalString('payeeName', 1, 150) &&
+             isValidOptionalString('payeePaymentDetails', 0, 300) &&
+             request.resource.data.createdAt is timestamp;
+    }
+
+    function isValidPurchaseCampaignUpdate() {
+      let validStatuses = ['interest', 'confirmation', 'quoting', 'voting', 'approved', 'finalized', 'ordered', 'completed', 'cancelled'];
+      return hasRequiredFields(['title', 'description', 'category', 'estimatedBudget', 'minParticipants', 'maxParticipants', 'status', 'organizerUid', 'allocationModel', 'votingPolicy', 'createdAt']) &&
+             hasOnlyAllowedFields(['title', 'description', 'category', 'estimatedBudget', 'minParticipants', 'maxParticipants', 'interestDeadline', 'confirmationDeadline', 'status', 'organizerUid', 'votingPolicy', 'allocationModel', 'finalizedSnapshot', 'selectedQuotationId', 'finalizedNetTotal', 'finalizedAt', 'actualAmount', 'payeeUid', 'payeeName', 'payeePaymentDetails', 'createdAt', 'updatedAt']) &&
+             validStringLength('title', 1, 200) &&
+             validStringLength('description', 0, 2000) &&
+             validStringLength('category', 1, 100) &&
+             isPositiveNumber(request.resource.data.estimatedBudget) &&
+             request.resource.data.minParticipants is int &&
+             request.resource.data.minParticipants >= 1 &&
+             request.resource.data.maxParticipants is int &&
+             request.resource.data.maxParticipants >= request.resource.data.minParticipants &&
+             request.resource.data.maxParticipants <= 5000 &&
+             request.resource.data.status in validStatuses &&
+             request.resource.data.allocationModel in ['equal', 'custom', 'item_based', 'weighted', 'flat_based', 'sponsor', 'partial_sponsor'] &&
+             request.resource.data.votingPolicy in ['simple_majority', 'weighted_by_units', 'admin_approval'] &&
+             (!('interestDeadline' in request.resource.data) || request.resource.data.interestDeadline is timestamp) &&
+             (!('confirmationDeadline' in request.resource.data) || request.resource.data.confirmationDeadline is timestamp) &&
+             isValidOptionalString('selectedQuotationId', 1, 128) &&
+             (!('finalizedNetTotal' in request.resource.data) || isNonNegativeNumber(request.resource.data.finalizedNetTotal)) &&
+             (!('finalizedAt' in request.resource.data) || request.resource.data.finalizedAt is timestamp) &&
+             (!('actualAmount' in request.resource.data) || isNonNegativeNumber(request.resource.data.actualAmount)) &&
+             isValidOptionalString('payeeUid', 1, 128) &&
+             isValidOptionalString('payeeName', 1, 150) &&
+             isValidOptionalString('payeePaymentDetails', 0, 300) &&
+             (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp);
+    }
+
+    function isValidCampaignInterest(uid) {
+      return hasRequiredFields(['uid', 'response', 'quantity']) &&
+             hasOnlyAllowedFields(['uid', 'response', 'quantity', 'preferredProduct', 'comment', 'updatedAt']) &&
+             request.resource.data.uid == uid &&
+             request.resource.data.response in ['interested', 'maybe', 'not_interested'] &&
+             request.resource.data.quantity is int &&
+             request.resource.data.quantity >= 0 &&
+             request.resource.data.quantity <= 1000 &&
+             isValidOptionalString('preferredProduct', 0, 200) &&
+             isValidOptionalString('comment', 0, 500) &&
+             (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp);
+    }
+
+    function isValidCampaignVote(uid) {
+      return hasRequiredFields(['uid', 'quotationId', 'votedAt']) &&
+             hasOnlyAllowedFields(['uid', 'quotationId', 'votedAt']) &&
+             request.resource.data.uid == uid &&
+             validStringLength('quotationId', 1, 128) &&
+             request.resource.data.votedAt is timestamp;
+    }
+
+    function isValidVendorQuotationCreate() {
+      return hasRequiredFields(['campaignId', 'vendorName', 'baseTotal', 'gstAmount', 'deliveryCharge', 'discount', 'warranty', 'deliveryDays', 'isSelected', 'voteCount', 'createdAt']) &&
+             hasOnlyAllowedFields(['campaignId', 'vendorName', 'items', 'baseTotal', 'gstAmount', 'deliveryCharge', 'discount', 'warranty', 'deliveryDays', 'pdfUrl', 'isSelected', 'voteCount', 'createdAt']) &&
+             validStringLength('campaignId', 1, 128) &&
+             validStringLength('vendorName', 1, 200) &&
+             (!('items' in request.resource.data) || isValidList(request.resource.data.items, 100)) &&
+             isNonNegativeNumber(request.resource.data.baseTotal) &&
+             isNonNegativeNumber(request.resource.data.gstAmount) &&
+             isNonNegativeNumber(request.resource.data.deliveryCharge) &&
+             isNonNegativeNumber(request.resource.data.discount) &&
+             validStringLength('warranty', 0, 300) &&
+             request.resource.data.deliveryDays is int &&
+             request.resource.data.deliveryDays >= 0 &&
+             request.resource.data.deliveryDays <= 3650 &&
+             (!('pdfUrl' in request.resource.data) || request.resource.data.pdfUrl == null || isValidUrl(request.resource.data.pdfUrl)) &&
+             request.resource.data.isSelected == false &&
+             request.resource.data.voteCount == 0 &&
+             request.resource.data.createdAt is timestamp;
+    }
+
+    function isValidPurchaseParticipantCreate() {
+      return hasRequiredFields(['campaignId', 'uid', 'displayName', 'flatNumber', 'units', 'weight', 'allocatedAmount', 'paidAmount', 'paymentStatus', 'confirmedAt']) &&
+             hasOnlyAllowedFields(['campaignId', 'uid', 'displayName', 'flatNumber', 'units', 'weight', 'allocatedAmount', 'paidAmount', 'paymentStatus', 'confirmedAt']) &&
+             validStringLength('campaignId', 1, 128) &&
+             request.resource.data.uid == request.auth.uid &&
+             validStringLength('displayName', 1, 100) &&
+             validStringLength('flatNumber', 0, 50) &&
+             request.resource.data.units is int &&
+             request.resource.data.units >= 1 &&
+             request.resource.data.units <= 1000 &&
+             isPositiveNumber(request.resource.data.weight) &&
+             request.resource.data.allocatedAmount == 0 &&
+             request.resource.data.paidAmount == 0 &&
+             request.resource.data.paymentStatus == 'pending' &&
+             request.resource.data.confirmedAt is timestamp;
+    }
+
+    function isValidPurchaseOrderCreate() {
+      return hasRequiredFields(['campaignId', 'actualAmount', 'completedByUid', 'completedAt']) &&
+             hasOnlyAllowedFields(['campaignId', 'actualAmount', 'completedByUid', 'completedAt']) &&
+             validStringLength('campaignId', 1, 128) &&
+             isNonNegativeNumber(request.resource.data.actualAmount) &&
+             request.resource.data.completedByUid == request.auth.uid &&
+             request.resource.data.completedAt is timestamp;
+    }
+
+    function isValidContributionCreate() {
+      return hasRequiredFields(['moduleId', 'referenceId', 'uid', 'amount', 'gatewayProvider', 'gatewayTransactionRef', 'status', 'verifiedByServer', 'idempotencyKey', 'createdAt']) &&
+             hasOnlyAllowedFields(['moduleId', 'referenceId', 'uid', 'amount', 'gatewayProvider', 'gatewayTransactionRef', 'status', 'verifiedByServer', 'idempotencyKey', 'createdAt']) &&
+             validStringLength('moduleId', 1, 64) &&
+             validStringLength('referenceId', 1, 128) &&
+             request.resource.data.uid == request.auth.uid &&
+             isPositiveNumber(request.resource.data.amount) &&
+             validStringLength('gatewayProvider', 1, 64) &&
+             validStringLength('gatewayTransactionRef', 1, 200) &&
+             request.resource.data.status == 'pending_verification' &&
+             request.resource.data.verifiedByServer == false &&
+             validStringLength('idempotencyKey', 1, 128) &&
+             request.resource.data.createdAt is timestamp;
+    }
+
+    function isValidPaymentTransactionLockCreate() {
+      return hasRequiredFields(['contributionId', 'uid', 'referenceId', 'gatewayTransactionRef', 'createdAt']) &&
+             hasOnlyAllowedFields(['contributionId', 'uid', 'referenceId', 'gatewayTransactionRef', 'createdAt']) &&
+             validStringLength('contributionId', 1, 128) &&
+             request.resource.data.uid == request.auth.uid &&
+             validStringLength('referenceId', 1, 128) &&
+             validStringLength('gatewayTransactionRef', 1, 200) &&
+             request.resource.data.createdAt is timestamp;
+    }
+
+    function isValidAuditLogCreate(societyId) {
+      return hasRequiredFields(['actorUid', 'societyId', 'action', 'moduleId', 'targetEntity', 'timestamp']) &&
+             hasOnlyAllowedFields(['actorUid', 'societyId', 'action', 'moduleId', 'targetEntity', 'previousValue', 'newValue', 'timestamp']) &&
+             request.resource.data.actorUid == request.auth.uid &&
+             request.resource.data.societyId == societyId &&
+             validStringLength('action', 1, 128) &&
+             validStringLength('moduleId', 1, 64) &&
+             validStringLength('targetEntity', 1, 300) &&
+             (!('previousValue' in request.resource.data) || (request.resource.data.previousValue is map && request.resource.data.previousValue.keys().size() <= 50)) &&
+             (!('newValue' in request.resource.data) || (request.resource.data.newValue is map && request.resource.data.newValue.keys().size() <= 50)) &&
+             request.resource.data.timestamp == request.time;
+    }
+
+    function isValidNotificationEventCreate() {
+      return hasRequiredFields(['societyId', 'eventType', 'title', 'body', 'createdByUid', 'status', 'attempts', 'createdAt']) &&
+             hasOnlyAllowedFields(['societyId', 'eventType', 'title', 'body', 'createdByUid', 'targetUid', 'targetTopic', 'data', 'status', 'attempts', 'createdAt']) &&
+             validStringLength('societyId', 1, 128) &&
+             belongsToApprovedSociety(request.resource.data.societyId) &&
+             validStringLength('eventType', 1, 100) &&
+             validStringLength('title', 1, 200) &&
+             validStringLength('body', 1, 1000) &&
+             request.resource.data.createdByUid == request.auth.uid &&
+             isValidOptionalString('targetUid', 1, 128) &&
+             isValidOptionalString('targetTopic', 1, 200) &&
+             (!('data' in request.resource.data) || (request.resource.data.data is map && request.resource.data.data.keys().size() <= 30)) &&
+             request.resource.data.status == 'pending' &&
+             request.resource.data.attempts == 0 &&
+             request.resource.data.createdAt is timestamp;
+    }
+
+    function isValidAsset() {
+      return hasRequiredFields(['poolId', 'name', 'ownershipType', 'condition', 'status', 'qrCode', 'purchaseValue']) &&
+             hasOnlyAllowedFields(['poolId', 'name', 'ownershipType', 'condition', 'status', 'qrCode', 'purchaseValue', 'depreciationRate', 'sourcePurchaseOrderId', 'createdAt', 'updatedAt']) &&
+             validStringLength('poolId', 1, 128) &&
+             validStringLength('name', 1, 200) &&
+             request.resource.data.ownershipType in ['society_owned', 'group_owned', 'individual_shared'] &&
+             request.resource.data.condition in ['good', 'fair', 'damaged', 'lost'] &&
+             request.resource.data.status in ['available', 'borrowed', 'maintenance', 'retired'] &&
+             validStringLength('qrCode', 1, 200) &&
+             isNonNegativeNumber(request.resource.data.purchaseValue) &&
+             (!('depreciationRate' in request.resource.data) || isNonNegativeNumber(request.resource.data.depreciationRate)) &&
+             isValidOptionalString('sourcePurchaseOrderId', 1, 128) &&
+             (!('createdAt' in request.resource.data) || request.resource.data.createdAt is timestamp) &&
+             (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp);
+    }
+
+    function isValidDamageReportCreate() {
+      return hasRequiredFields(['assetId', 'moduleId', 'reportedByUid', 'severity', 'description', 'status', 'createdAt']) &&
+             hasOnlyAllowedFields(['assetId', 'moduleId', 'reportedByUid', 'severity', 'description', 'repairCost', 'status', 'createdAt']) &&
+             validStringLength('assetId', 1, 128) &&
+             validStringLength('moduleId', 1, 64) &&
+             request.resource.data.reportedByUid == request.auth.uid &&
+             request.resource.data.severity in ['minor', 'major', 'damaged', 'lost'] &&
+             validStringLength('description', 1, 2000) &&
+             (!('repairCost' in request.resource.data) || isNonNegativeNumber(request.resource.data.repairCost)) &&
+             request.resource.data.status == 'open' &&
+             request.resource.data.createdAt is timestamp;
+    }
+
+    function isValidDamageReportUpdate() {
+      return hasRequiredFields(['assetId', 'moduleId', 'reportedByUid', 'severity', 'description', 'status', 'createdAt']) &&
+             hasOnlyAllowedFields(['assetId', 'moduleId', 'reportedByUid', 'severity', 'description', 'repairCost', 'status', 'createdAt', 'updatedAt']) &&
+             request.resource.data.severity in ['minor', 'major', 'damaged', 'lost'] &&
+             validStringLength('description', 1, 2000) &&
+             (!('repairCost' in request.resource.data) || isNonNegativeNumber(request.resource.data.repairCost)) &&
+             request.resource.data.status in ['open', 'in_review', 'resolved', 'closed'] &&
+             (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp);
+    }
+
+    function isValidMaintenance() {
+      return hasRequiredFields(['assetId', 'description', 'status']) &&
+             hasOnlyAllowedFields(['assetId', 'moduleId', 'description', 'cost', 'vendorName', 'status', 'scheduledAt', 'completedAt', 'createdAt', 'updatedAt']) &&
+             validStringLength('assetId', 1, 128) &&
+             isValidOptionalString('moduleId', 1, 64) &&
+             validStringLength('description', 1, 2000) &&
+             (!('cost' in request.resource.data) || isNonNegativeNumber(request.resource.data.cost)) &&
+             isValidOptionalString('vendorName', 1, 200) &&
+             request.resource.data.status in ['scheduled', 'in_progress', 'completed', 'cancelled'] &&
+             (!('scheduledAt' in request.resource.data) || request.resource.data.scheduledAt is timestamp) &&
+             (!('completedAt' in request.resource.data) || request.resource.data.completedAt is timestamp) &&
+             (!('createdAt' in request.resource.data) || request.resource.data.createdAt is timestamp) &&
+             (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is timestamp);
+    }
+
+    // ===============================================================
+    // Top-Level Collections
+    // ===============================================================
+
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isSuperAdmin();
+      allow create: if isOwner(userId) && isValidUserCreate(userId);
+      allow update: if isOwner(userId) &&
+                       isValidUserUpdate(userId) &&
+                       areImmutableFieldsUnchanged(['uid', 'isSuperAdmin', 'createdAt']);
+      allow delete: if false;
+
+      match /preferences/{societyId} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId) && isValidResidentPreferences();
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    match /societyJoinCodes/{joinCode} {
+      allow get: if isAuthenticated();
+      allow list: if false;
+      allow create: if isAuthenticated() && isValidSocietyJoinCodeCreate();
+      allow update: if isSuperAdmin() && isValidSocietyJoinCodeUpdate();
+      allow delete: if false;
+    }
+
+    match /notificationEvents/{eventId} {
+      allow read: if false;
+      allow create: if isAuthenticated() && isValidNotificationEventCreate();
+      allow update, delete: if false;
+    }
+
+    match /societies/{societyId} {
+      allow read: if isAuthenticated() && (
+                    isSuperAdmin() ||
+                    belongsToSociety(societyId) ||
+                    resource.data.createdByUid == request.auth.uid
+                  );
+      allow create: if isAuthenticated() && isValidSocietyCreate();
+      allow update: if isSuperAdmin() && isValidSocietyUpdate();
+      allow delete: if false;
+
+      // =============================================================
+      // Multi-Tenant Society Subcollections
+      // =============================================================
+
+      match /members/{memberId} {
+        allow read: if belongsToApprovedSociety(societyId) ||
+                       isOwner(memberId) ||
+                       isSuperAdmin();
+        allow create: if isValidMemberBase(memberId) && (
+                         (isSuperAdmin() &&
+                          request.resource.data.role == 'society_admin' &&
+                          request.resource.data.membershipStatus == 'active') ||
+                         (isOwner(memberId) &&
+                          get(/databases/$(database)/documents/societies/$(societyId)).data.approvalStatus == 'approved' &&
+                          request.resource.data.role == 'resident' &&
+                          request.resource.data.membershipStatus == 'pending' &&
+                          request.resource.data.permissions == [])
+                       );
+        allow update: if isSocietyAdmin(societyId) &&
+                         isValidMemberBase(memberId) &&
+                         areImmutableFieldsUnchanged(['uid', 'joinedAt']);
+        allow delete: if false;
+      }
+
+      match /settings/modules {
+        allow read: if belongsToApprovedSociety(societyId) || isSuperAdmin();
+        allow create: if (isSuperAdmin() ||
+                          (belongsToApprovedSociety(societyId) && isSocietyAdmin(societyId))) &&
+                         isValidModuleSettings();
+        allow update: if belongsToApprovedSociety(societyId) &&
+                         isSocietyAdmin(societyId) &&
+                         isValidModuleSettings();
+        allow delete: if false;
+      }
+
+      match /settings/subscription {
+        allow read: if belongsToApprovedSociety(societyId) || isSuperAdmin();
+        allow write: if false;
+      }
+
+      match /settings/policies {
+        allow read: if belongsToApprovedSociety(societyId) || isSuperAdmin();
+        allow create: if (isSuperAdmin() ||
+                          (belongsToApprovedSociety(societyId) && isSocietyAdmin(societyId))) &&
+                         isValidPoliciesSettings();
+        allow update: if belongsToApprovedSociety(societyId) &&
+                         isSocietyAdmin(societyId) &&
+                         isValidPoliciesSettings();
+        allow delete: if false;
+      }
+
+      match /settings/permissions {
+        allow read: if belongsToApprovedSociety(societyId) || isSuperAdmin();
+        allow create: if (isSuperAdmin() ||
+                          (belongsToApprovedSociety(societyId) && isSocietyAdmin(societyId))) &&
+                         isValidPermissionsSettings();
+        allow update: if belongsToApprovedSociety(societyId) &&
+                         isSocietyAdmin(societyId) &&
+                         isValidPermissionsSettings();
+        allow delete: if false;
+      }
+
+      match /resources/{resourceId} {
+        allow read: if belongsToApprovedSociety(societyId);
+        allow create: if belongsToApprovedSociety(societyId) &&
+                         isValidResource() &&
+                         (isResourceManagerOrAdmin(societyId) ||
+                          (request.resource.data.moduleId == 'community_sharing' &&
+                           request.resource.data.ownerUid == request.auth.uid));
+        allow update: if belongsToApprovedSociety(societyId) &&
+                         isValidResource() &&
+                         areImmutableFieldsUnchanged(['createdAt', 'moduleId', 'ownerUid']) &&
+                         (isResourceManagerOrAdmin(societyId) ||
+                          (resource.data.moduleId == 'community_sharing' &&
+                           resource.data.ownerUid == request.auth.uid) ||
+                          (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['availableQuantity', 'updatedAt']) &&
+                           request.resource.data.availableQuantity >= 0 &&
+                           request.resource.data.availableQuantity <= resource.data.totalQuantity &&
+                           (request.resource.data.availableQuantity == resource.data.availableQuantity - 1 ||
+                            request.resource.data.availableQuantity == resource.data.availableQuantity + 1)));
+        allow delete: if belongsToApprovedSociety(societyId) &&
+                         (isResourceManagerOrAdmin(societyId) ||
+                          (resource.data.moduleId == 'community_sharing' &&
+                           resource.data.ownerUid == request.auth.uid));
+      }
+
+      match /bookings/{bookingId} {
+        allow read: if belongsToApprovedSociety(societyId);
+        allow create: if belongsToApprovedSociety(societyId) &&
+                         isValidBookingCreate(societyId);
+        allow update: if belongsToApprovedSociety(societyId) &&
+                         (resource.data.memberId == request.auth.uid || isResourceManagerOrAdmin(societyId)) &&
+                         isValidBookingUpdate(societyId) &&
+                         areImmutableFieldsUnchanged(['resourceId', 'memberId', 'startTime', 'endTime', 'createdAt']);
+        allow delete: if false;
+      }
+
+      match /bookingSlotLocks/{lockId} {
+        allow read: if belongsToApprovedSociety(societyId);
+        allow create: if belongsToApprovedSociety(societyId) &&
+                         isValidBookingSlotLockCreate();
+        allow update: if false;
+        allow delete: if belongsToApprovedSociety(societyId) &&
+                         (resource.data.memberId == request.auth.uid || isResourceManagerOrAdmin(societyId));
+      }
+
+      match /borrowings/{borrowingId} {
+        allow read: if belongsToApprovedSociety(societyId);
+        allow create: if belongsToApprovedSociety(societyId) &&
+                         isValidBorrowingCreate();
+        allow update: if belongsToApprovedSociety(societyId) &&
+                         (resource.data.memberId == request.auth.uid || isResourceManagerOrAdmin(societyId)) &&
+                         isValidBorrowingUpdate();
+        allow delete: if false;
+      }
+
+      match /activeBorrowingLocks/{lockId} {
+        allow read: if belongsToApprovedSociety(societyId);
+        allow create: if belongsToApprovedSociety(societyId) &&
+                         isValidActiveBorrowingLockCreate();
+        allow update: if false;
+        allow delete: if belongsToApprovedSociety(societyId) &&
+                         (resource.data.memberId == request.auth.uid || isResourceManagerOrAdmin(societyId));
+      }
+
+      match /groups/{groupId} {
+        allow read: if belongsToApprovedSociety(societyId);
+        allow create: if belongsToApprovedSociety(societyId) &&
+                         isOrganizerOrAdmin(societyId) &&
+                         isValidGroupCreate();
+        allow update: if belongsToApprovedSociety(societyId) &&
+                         isOrganizerOrAdmin(societyId) &&
+                         isValidGroupUpdate() &&
+                         areImmutableFieldsUnchanged(['createdAt', 'poolBalance']);
+        allow delete: if false;
+      }
+
+      match /purchaseCampaigns/{campaignId} {
+        allow read: if belongsToApprovedSociety(societyId);
+        allow create: if belongsToApprovedSociety(societyId) &&
+                         isValidPurchaseCampaignCreate();
+        allow update: if belongsToApprovedSociety(societyId) &&
+                         (isOrganizerOrAdmin(societyId) || resource.data.organizerUid == request.auth.uid) &&
+                         isValidPurchaseCampaignUpdate() &&
+                         areImmutableFieldsUnchanged(['organizerUid', 'createdAt']);
+        allow delete: if false;
+
+        match /interests/{uid} {
+          allow read: if belongsToApprovedSociety(societyId);
+          allow create: if belongsToApprovedSociety(societyId) &&
+                           isOwner(uid) &&
+                           isValidCampaignInterest(uid);
+          allow update: if belongsToApprovedSociety(societyId) &&
+                           isOwner(uid) &&
+                           isValidCampaignInterest(uid) &&
+                           areImmutableFieldsUnchanged(['uid']);
+          allow delete: if belongsToApprovedSociety(societyId) && isOwner(uid);
+        }
+
+        match /votes/{uid} {
+          allow read: if belongsToApprovedSociety(societyId);
+          allow create: if belongsToApprovedSociety(societyId) &&
+                           isOwner(uid) &&
+                           isValidCampaignVote(uid);
+          allow update, delete: if false;
+        }
+      }
+
+      match /vendorQuotations/{quotationId} {
+        allow read: if belongsToApprovedSociety(societyId);
+        allow create: if belongsToApprovedSociety(societyId) &&
+                         isValidVendorQuotationCreate() &&
+                         (isOrganizerOrAdmin(societyId) ||
+                          isCampaignOrganizer(societyId, request.resource.data.campaignId));
+        allow update: if belongsToApprovedSociety(societyId) && (
+                         (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['voteCount']) &&
+                          request.resource.data.voteCount is int &&
+                          request.resource.data.voteCount == resource.data.voteCount + 1) ||
+                         ((isOrganizerOrAdmin(societyId) ||
+                           isCampaignOrganizer(societyId, resource.data.campaignId)) &&
+                          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isSelected']) &&
+                          request.resource.data.isSelected == true)
+                       );
+        allow delete: if false;
+      }
+
+      match /purchaseParticipants/{participantId} {
+        allow read: if belongsToApprovedSociety(societyId);
+        allow create: if belongsToApprovedSociety(societyId) &&
+                         isValidPurchaseParticipantCreate();
+        allow update: if belongsToApprovedSociety(societyId) &&
+                         areImmutableFieldsUnchanged(['campaignId', 'uid', 'confirmedAt']) && (
+                         ((isOrganizerOrAdmin(societyId) ||
+                           isCampaignOrganizer(societyId, resource.data.campaignId)) &&
+                          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['allocatedAmount', 'paymentStatus']) &&
+                          isNonNegativeNumber(request.resource.data.allocatedAmount) &&
+                          request.resource.data.paymentStatus == 'due') ||
+                         (resource.data.uid == request.auth.uid &&
+                          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['paymentStatus', 'lastClaimContributionId']) &&
+                          request.resource.data.paymentStatus == 'pending_verification' &&
+                          validStringLength('lastClaimContributionId', 1, 128)) ||
+                         (exists(/databases/$(database)/documents/societies/$(societyId)/purchaseCampaigns/$(resource.data.campaignId)) &&
+                          get(/databases/$(database)/documents/societies/$(societyId)/purchaseCampaigns/$(resource.data.campaignId)).data.payeeUid == request.auth.uid &&
+                          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['paidAmount', 'paymentStatus', 'verifiedByUid', 'verifiedAt']) &&
+                          isNonNegativeNumber(request.resource.data.paidAmount) &&
+                          request.resource.data.paymentStatus == 'paid' &&
+                          request.resource.data.verifiedByUid == request.auth.uid &&
+                          request.resource.data.verifiedAt is timestamp)
+                       );
+        allow delete: if false;
+      }
+
+      match /purchaseOrders/{purchaseId} {
+        allow read: if belongsToApprovedSociety(societyId);
+        allow create: if belongsToApprovedSociety(societyId) &&
+                         isValidPurchaseOrderCreate() &&
+                         (isOrganizerOrAdmin(societyId) ||
+                          isCampaignOrganizer(societyId, request.resource.data.campaignId));
+        allow update, delete: if false;
+      }
+
+      match /contributions/{contributionId} {
+        allow read: if belongsToApprovedSociety(societyId);
+        allow create: if belongsToApprovedSociety(societyId) &&
+                         isValidContributionCreate();
+        allow update, delete: if false;
+      }
+
+      match /paymentTransactionLocks/{lockId} {
+        allow read: if belongsToApprovedSociety(societyId);
+        allow create: if belongsToApprovedSociety(societyId) &&
+                         isValidPaymentTransactionLockCreate();
+        allow update, delete: if false;
+      }
+
+      match /assets/{assetId} {
+        allow read: if belongsToApprovedSociety(societyId);
+        allow create: if belongsToApprovedSociety(societyId) &&
+                         isAssetManagerOrAdmin(societyId) &&
+                         isValidAsset();
+        allow update: if belongsToApprovedSociety(societyId) &&
+                         isValidAsset() &&
+                         areImmutableFieldsUnchanged(['createdAt', 'qrCode', 'purchaseValue', 'ownershipType', 'poolId']) &&
+                         (isAssetManagerOrAdmin(societyId) ||
+                          (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['condition', 'status']) &&
+                           request.resource.data.condition in ['damaged', 'lost'] &&
+                           request.resource.data.status in ['maintenance', 'retired']));
+        allow delete: if false;
+      }
+
+      match /damageReports/{reportId} {
+        allow read: if belongsToApprovedSociety(societyId);
+        allow create: if belongsToApprovedSociety(societyId) &&
+                         isValidDamageReportCreate();
+        allow update: if belongsToApprovedSociety(societyId) &&
+                         isAssetManagerOrAdmin(societyId) &&
+                         isValidDamageReportUpdate() &&
+                         areImmutableFieldsUnchanged(['reportedByUid', 'assetId', 'moduleId', 'createdAt']);
+        allow delete: if false;
+      }
+
+      match /maintenance/{maintenanceId} {
+        allow read: if belongsToApprovedSociety(societyId);
+        allow create: if belongsToApprovedSociety(societyId) &&
+                         isMaintenanceManagerOrAdmin(societyId) &&
+                         isValidMaintenance();
+        allow update: if belongsToApprovedSociety(societyId) &&
+                         isMaintenanceManagerOrAdmin(societyId) &&
+                         isValidMaintenance() &&
+                         areImmutableFieldsUnchanged(['createdAt']);
+        allow delete: if false;
+      }
+
+      match /auditLogs/{auditId} {
+        allow read: if belongsToApprovedSociety(societyId) || isSuperAdmin();
+        allow create: if (isSuperAdmin() || belongsToApprovedSociety(societyId)) &&
+                         isValidAuditLogCreate(societyId);
+        allow update, delete: if false;
+      }
+    }
+  }
+}
